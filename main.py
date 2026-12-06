@@ -22,7 +22,7 @@ LOAD_WARNINGS: list[str] = []
 class Laptop:
     name: str
     price_chf: float
-    performance: float  # benchmark-style score, 0–100
+    performance: float  # illustrative score, 0–100
     weight_kg: float
     operating_system: str
     compatibility: str
@@ -78,12 +78,14 @@ def price_membership(price: float, budget: float) -> float:
 def performance_membership(value: float, target: float) -> float:
     """Continuous satisfaction of desired performance, with extra-performance bonus."""
     target = max(20.0, min(100.0, target))
-    low, high = target * 0.60, min(target, 95.0)
+    low = target * 0.60
     if value <= low:
         return 0.15 * max(value, 0) / low
-    if value <= high:
-        return 0.15 + 0.67 * (value - low) / (high - low)
-    return min(1.0, 0.82 + 0.18 * (value - high) / (100 - high))
+    # Keep the original curve up to target 95; above it, the base
+    # membership still responds to the target without dividing by zero.
+    base = 0.15 + 0.67 * ramp(value, low, target)
+    bonus = 0.18 * ramp(value, min(target, 95.0), 100.0)
+    return min(1.0, base + bonus)
 
 
 def portability_membership(weight: float, preferred_max: float) -> float:
@@ -207,6 +209,12 @@ def rank_laptops(laptops: list[Laptop], prefs: Preferences) -> list[dict]:
         raise ValueError("Preferred weight must be positive")
     if prefs.workload not in ("general", "gaming"):
         raise ValueError("Unknown main task")
+    if not isinstance(prefs.operating_system, str) or not isinstance(prefs.compatibility, str):
+        raise ValueError("Operating system and compatibility must be text")
+    if not isinstance(prefs.strict_budget, bool):
+        raise ValueError("Strict budget must be true or false")
+    if set(prefs.weights) - {"Price", "Performance", "Portability", "Battery size"}:
+        raise ValueError("Unknown preference criterion")
     eligible = [laptop for laptop in laptops if meets_constraints(laptop, prefs)]
     total_weight = sum(prefs.weights.values())
     if total_weight <= 0 or any(not math.isfinite(weight) or weight < 0 or weight > 5 for weight in prefs.weights.values()):
@@ -284,7 +292,7 @@ def load_laptops(path: Path = DATA_FILE) -> list[Laptop]:
             price_chf = raw_price * euro_to_chf if euro_price else raw_price
             performance = _number(row[columns["performance"]]) if columns["performance"] else _estimate_performance(
                 row.get(cpu_col, "") if cpu_col else "", row.get(gpu_col, "") if gpu_col else "", row.get(ram_col, "") if ram_col else "")
-            laptops.append(Laptop(
+            laptop = Laptop(
                 name=(row[columns["name"]].strip() if columns["name"] else row.get("Manufacturer", "") + " " + row.get("Product", "")).strip(), price_chf=price_chf,
                 performance=performance,
                 weight_kg=float(str(row[columns["weight"]]).lower().replace("kgs", "").replace("kg", "").strip()),
@@ -297,8 +305,18 @@ def load_laptops(path: Path = DATA_FILE) -> list[Laptop]:
                 battery_wh=float(row.get("battery_wh", "0") or "0"),
                 cpu_index=float(row.get("cpu_index", "0") or "0"),
                 gpu_index=float(row.get("gpu_index", "0") or "0"),
-            ))
-        except (ValueError, TypeError, KeyError) as exc:
+            )
+            if not laptop.name or not laptop.operating_system:
+                raise ValueError("Missing laptop name or operating system")
+            if not all(math.isfinite(x) and x > 0 for x in (laptop.price_chf, laptop.weight_kg)):
+                raise ValueError("Price and weight must be positive and finite")
+            if not all(math.isfinite(x) and 0 <= x <= 100 for x in
+                       (laptop.performance, laptop.cpu_index, laptop.gpu_index)):
+                raise ValueError("Performance indices must be between 0 and 100")
+            if not math.isfinite(laptop.battery_wh) or min(laptop.battery_wh, laptop.ram_gb, laptop.storage_gb) < 0:
+                raise ValueError("Hardware capacities must be non-negative and finite")
+            laptops.append(laptop)
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
             warning = f"Skipped CSV row {row_number}: {exc}"
             LOAD_WARNINGS.append(warning)
             print(warning, file=sys.stderr)
@@ -349,23 +367,36 @@ def interpret_request(text: str, defaults: dict | None = None) -> dict:
     }
     mapped = []
 
-    # Explicit limits are different from a preferred, flexible budget.
-    if re.search(r"\b(no more than|at most|cannot exceed|must not exceed|strict budget|strictly under|strictly below|maximum budget)\b", lower):
-        values["strict_budget"] = True
-        mapped.append("strict budget limit")
-    elif re.search(r"\b(around|about|roughly|approximately|ideally|preferably|flexible budget|could spend more|a little more)\b", lower):
-        values["strict_budget"] = False
-        mapped.append("flexible preferred budget")
-
-    money = re.search(r"(?:chf\s*)?([0-9][0-9,.'’ ]*)\s*(?:chf|francs?)\b", lower)
-    budget_multiplier = 1
+    # A number with a currency or budget phrase is a price, not a weight.
+    number = r"(?:[0-9]{1,3}(?:[ ,'’][0-9]{3})+|[0-9]+)(?:[.,][0-9]+)?"
+    amount = rf"(?P<amount>{number})(?:\s*(?P<multiplier>k|grand|thousand))?"
+    end = r"(?![\w.,'’])(?!\s+\d{3}\b)(?!\s*(?:kg|g|gb|tb|wh|hours?|h|chf|francs?)\b)(?!\s*(?:/\s*100|%))"
+    # Explicit currency takes priority; otherwise require a price-related phrase.
+    money = re.search(rf"\b(?:chf\s*{amount}{end})", lower)
     if not money:
-        money = re.search(r"\b(?:under|below|less than|up to|no more than|budget(?: of)?|around|about)\s+(?:chf\s*)?([0-9][0-9,.'’ ]*)(?:\s*(k|grand|thousand))?\b(?!\s*kg)", lower)
-        if money and money.group(2):
-            budget_multiplier = 1000
+        money = re.search(rf"(?<![\w.,'’]){amount}\s*(?:chf|francs?)\b", lower)
+    if not money:
+        money = re.search(
+            rf"\b(?:under|below|less than|up to|no more than|at most|cannot exceed|must not exceed|"
+            rf"strictly under|strictly below|(?:strict |maximum |max )?budget(?: of)?|"
+            rf"around|about|roughly|approximately|ideally|preferably)\s+{amount}{end}", lower)
     if money:
-        values["budget"] = _parse_user_number(money.group(1)) * budget_multiplier
-        mapped.append(f"budget → CHF {values['budget']:,.0f}")
+        budget = _parse_user_number(money.group("amount"))
+        if money.group("multiplier"):
+            budget *= 1000
+        if not math.isfinite(budget) or budget <= 0:
+            raise ValueError("Budget must be a positive finite number")
+        values["budget"] = budget
+        # Only an explicit absolute limit activates strict mode. Ordinary
+        # phrases such as "under 900" remain flexible and can be edited.
+        prefix = lower[:money.start("amount")]
+        if re.search(r"\b(no more than|at most|cannot exceed|must not exceed|strict budget|strictly under|strictly below|maximum budget|max budget)\s*(?:chf\s*)?$", prefix):
+            values["strict_budget"] = True
+            mapped.append("absolute budget limit (editable)")
+        elif re.search(r"\b(under|below|less than|up to|around|about|roughly|approximately|ideally|preferably|flexible budget)\s*(?:chf\s*)?$", prefix):
+            values["strict_budget"] = False
+            mapped.append("flexible preferred budget")
+        mapped.append(f"budget → CHF {budget:,.2f}".rstrip("0").rstrip("."))
     elif re.search(r"\b(relatively|fairly|somewhat|reasonably|quite|pretty|moderately)\s+(?:cheap|affordable|inexpensive|priced)\b|\b(good value|good deal|value for money|reasonable price|not too pricey|not break the bank|mid[- ]range|mid[- ]priced)\b", lower):
         values["budget"] = min(values["budget"], 1400)
         mapped.append(f"relatively affordable → budget up to CHF {values['budget']:,.0f}")
@@ -382,31 +413,35 @@ def interpret_request(text: str, defaults: dict | None = None) -> dict:
         values["budget"] = max(values["budget"], 2500)
         mapped.append(f"premium → budget up to CHF {values['budget']:,.0f}")
 
+    # Remove common negated gaming phrases before looking for positive terms.
+    gaming_pattern = r"(?:gam(?:e|es|ing)|3d rendering|3d design|3d modelling|3d modeling|gpu intensive|blender|cad)"
+    negative = r"(?:no|not(?: for)?|don['’]t (?:want|need|do|play)|do not (?:want|need|do|play)|without)"
+    task_text, negated_games = re.subn(rf"\b{negative}\s+(?:(?:any|a|an)\s+)?{gaming_pattern}\b", " ", lower)
     # A workload changes the CPU/GPU mixture, not the price or marketing category.
-    if re.search(r"\b(gam(?:e|es|ing)|3d rendering|3d design|3d modelling|3d modeling|gpu intensive|blender|cad)\b", lower):
+    if re.search(r"\b(gam(?:e|es|ing)|3d rendering|3d design|3d modelling|3d modeling|gpu intensive|blender|cad)\b", task_text):
         values["workload"] = "gaming"
         mapped.append("main task → games / 3D (GPU matters more)")
-    elif re.search(r"\b(school|studying|study|office|documents|browsing|writing|email|everyday)\b", lower):
+    elif negated_games or re.search(r"\b(school|studying|study|office|documents|browsing|writing|email|everyday)\b", task_text):
         values["workload"] = "general"
         mapped.append("main task → everyday work (CPU matters more)")
 
-    explicit_perf = re.search(r"(?:performance|score)\s*(?:of|at least|above|over|:)?\s*(\d{1,3})\s*(?:/\s*100|%)?", lower)
+    explicit_perf = re.search(r"(?:performance|score)\s*(?:of|at least|above|over|:)?\s*(\d{1,3})\s*(?:/\s*100|%)?", task_text)
     if explicit_perf:
         values["performance"] = max(20, min(100, float(explicit_perf.group(1))))
         mapped.append(f"performance → {values['performance']:.0f}/100")
-    elif re.search(r"\b(relatively fast|fairly fast|reasonably fast|pretty fast|quite fast)\b", lower):
+    elif re.search(r"\b(relatively fast|fairly fast|reasonably fast|pretty fast|quite fast)\b", task_text):
         values["performance"] = 72
         mapped.append("relatively fast → performance 72/100")
-    elif re.search(r"\b(very fast|super fast|extremely fast|blazing fast|lightning fast|doesn't lag|does not lag|no lag|doesn't feel slow|does not feel slow)\b", lower):
+    elif re.search(r"\b(very fast|super fast|extremely fast|blazing fast|lightning fast|doesn't lag|does not lag|no lag|doesn't feel slow|does not feel slow)\b", task_text):
         values["performance"] = 92
         mapped.append("very fast/no lag → performance 92/100")
-    elif re.search(r"\b(gaming|video editing|3d rendering|3d design|cad|machine learning|heavy workloads?|powerful|fast|quick|snappy|responsive|smooth|quick to load|runs apps well|lots of tabs|many tabs|multitasking|workhorse)\b", lower):
+    elif re.search(r"\b(gaming|video editing|3d rendering|3d design|cad|machine learning|heavy workloads?|powerful|fast|quick|snappy|responsive|smooth|quick to load|runs apps well|lots of tabs|many tabs|multitasking|workhorse)\b", task_text):
         values["performance"] = 85
         mapped.append("fast/powerful or demanding work → performance 85/100")
-    elif re.search(r"\b(programming|coding|developer|software development)\b", lower):
+    elif re.search(r"\b(programming|coding|developer|software development)\b", task_text):
         values["performance"] = 70
         mapped.append("programming/coding → performance 70/100")
-    elif re.search(r"\b(work from home|office work|video calls|streaming|watching movies|school|student|studying|everyday|normal use|web browsing|email|writing documents|documents and spreadsheets|basic|simple tasks?|light office)\b", lower):
+    elif re.search(r"\b(work from home|office work|video calls|streaming|watching movies|school|student|studying|everyday|normal use|web browsing|email|writing documents|documents and spreadsheets|basic|simple tasks?|light office)\b", task_text):
         values["performance"] = 55
         mapped.append("everyday study/work → performance 55/100")
 
@@ -439,12 +474,23 @@ def interpret_request(text: str, defaults: dict | None = None) -> dict:
         values["weight"] = 2.8
         mapped.append("weight is not a concern → maximum 2.8 kg")
 
-    for key, patterns, label in (
-        ("os", (r"\bmacos\b", r"\bmac os\b", r"\bmacbook\b", r"\bmac\b"), "macOS"),
-        ("os", (r"\bwindows\b",), "Windows"),
-        ("os", (r"\blinux\b", r"\bubuntu\b"), "Linux"),
+    os_text = lower
+    for patterns, label in (
+        (r"(?:macos|mac os|macbook|mac)", "macOS"),
+        (r"windows", "Windows"),
+        (r"(?:linux|ubuntu)", "Linux"),
     ):
-        if any(re.search(pattern, lower) for pattern in patterns):
+        os_text, removed = re.subn(rf"\b{negative}\s+(?:(?:any|a|an)\s+)?{patterns}\b", " ", os_text)
+        if removed:
+            if str(values["os"]).casefold() == label.casefold():
+                values["os"] = "Any"
+            mapped.append(f"{label} exclusion is not a supported filter; review the OS setting")
+    for pattern, label in (
+        (r"\b(?:macos|mac os|macbook|mac)\b", "macOS"),
+        (r"\bwindows\b", "Windows"),
+        (r"\b(?:linux|ubuntu)\b", "Linux"),
+    ):
+        if re.search(pattern, os_text):
             values["os"] = label
             mapped.append(f"operating system → {label}")
             break
@@ -455,6 +501,10 @@ def interpret_request(text: str, defaults: dict | None = None) -> dict:
         mapped.append(f"{feature}: not verifiable in demo catalog; not used for filtering")
         values["compatibility"] = "Any"
 
+    if not math.isfinite(values["budget"]) or values["budget"] <= 0:
+        raise ValueError("Budget must be a positive finite number")
+    if not math.isfinite(values["weight"]) or values["weight"] <= 0:
+        raise ValueError("Preferred weight must be positive and finite")
     return {"values": values, "mapped": mapped}
 
 
@@ -545,7 +595,7 @@ class AdvisorHandler(BaseHTTPRequestHandler):
                     raise ValueError("Expected JSON object with object defaults")
                 result = interpret_request(str(payload.get("text", "")), payload.get("defaults", {}))
                 self._json(200, result)
-            except (ValueError, OSError, json.JSONDecodeError) as exc:
+            except (ValueError, TypeError, OverflowError, OSError) as exc:
                 self._json(400, {"error": str(exc)})
             return
         if self.path != "/recommend":
@@ -562,7 +612,7 @@ class AdvisorHandler(BaseHTTPRequestHandler):
                          "Portability": float(payload["portabilityWeight"]),
                          "Battery size": float(payload.get("batteryWeight", 0))},
                 operating_system=payload.get("os", "Any"), compatibility=payload.get("compatibility", "Any"),
-                strict_budget=payload.get("strictBudget", False) is True,
+                strict_budget=payload.get("strictBudget", False),
                 workload=payload.get("workload", "general"),
             )
             results = rank_laptops(load_laptops(), prefs)
@@ -582,7 +632,7 @@ class AdvisorHandler(BaseHTTPRequestHandler):
                        "ruleStrengths": result["rule_strengths"],
                        "warnings": result["warnings"]} for result in results]
             self._json(200, {"results": answer})
-        except (ValueError, KeyError, OSError, json.JSONDecodeError) as exc:
+        except (ValueError, TypeError, KeyError, OverflowError, OSError) as exc:
             self._json(400, {"error": str(exc)})
 
     def _json(self, status, data):
